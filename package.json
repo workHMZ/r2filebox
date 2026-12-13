@@ -34,13 +34,13 @@
     "hono": "^4.13.17"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "1.7.0",
-    "@types/node": "^26.6.6",
+    "@cloudflare/vitest-plugin": "1.11.2",
+    "@types/node": "^26.6.12",
     "@typescript/typescript6": "^6.0.2",
-    "sharp": "0.35.5",
+    "sharp": "0.35.6",
     "typescript": "~7.0.2",
-    "vitest": "5.1.0",
-    "wrangler": "4.160.0"
+    "vitest": "5.1.2",
+    "wrangler": "4.173.0"
   },
   "cloudflare": {
     "bindings": {
