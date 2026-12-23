@@ -31,7 +31,7 @@
     "hash-password": "node worker/scripts/hash-password.mjs"
   },
   "dependencies": {
-    "hono": "^4.13.17"
+    "hono": "^4.13.26"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.7.0",
