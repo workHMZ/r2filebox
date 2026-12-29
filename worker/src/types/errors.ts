@@ -34,9 +34,21 @@ export const ErrorCode = {
 
   // Admin errors (api.admin.*)
   INVALID_CREDENTIALS: 'api.admin.invalidCredentials',
+  PASSWORD_LOGIN_DISABLED: 'api.admin.passwordLoginDisabled',
   FILE_NOT_FOUND: 'api.admin.fileNotFound',
   INVALID_CONFIG: 'api.admin.invalidConfig',
   TURNSTILE_CONFIG_MISSING: 'api.admin.turnstileConfigMissing',
+  PASSKEY_NOT_CONFIGURED: 'api.admin.passkeyNotConfigured',
+  PASSKEY_CHALLENGE_EXPIRED: 'api.admin.passkeyChallengeExpired',
+  PASSKEY_VERIFY_FAILED: 'api.admin.passkeyVerifyFailed',
+  PASSKEY_ALREADY_EXISTS: 'api.admin.passkeyAlreadyExists',
+  PASSKEY_NOT_FOUND: 'api.admin.passkeyNotFound',
+  PASSKEY_LIMIT_REACHED: 'api.admin.passkeyLimitReached',
+  PASSKEY_INVALID_DOMAIN: 'api.admin.passkeyInvalidDomain',
+  PASSKEY_MFA_PASSWORD_FIRST: 'api.admin.passkeyMfaPasswordFirst',
+  PASSKEY_REQUIRED_FOR_MFA: 'api.admin.passkeyRequiredForMfa',
+  PASSKEY_REQUIRED_FOR_PASSWORDLESS: 'api.admin.passkeyRequiredForPasswordless',
+  LAST_PASSKEY_PROTECTED: 'api.admin.lastPasskeyProtected',
 } as const
 
 export type ErrorCode = typeof ErrorCode[keyof typeof ErrorCode]

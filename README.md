@@ -113,6 +113,8 @@ Keep the generated secrets stable: changing `CODE_HASH_PEPPER` invalidates exist
 
 `ADMIN_USERNAME` defaults to `admin`. Turnstile is off by default. Set `TURNSTILE_SECRET_KEY` in the Worker's secrets, then enter the matching Site Key and enable Turnstile in the admin console.
 
+**Passkeys:** The admin console supports WebAuthn passkeys in three sign-in modes: password or passkey (default), password + passkey two-factor, and passkey-only. Passkeys bind to the domain (`rpId`) where they were registered; a domain with no registered passkeys falls back to password sign-in so domain migrations and preview URLs do not lock out production. If all registered authenticators for a domain are lost, set `ADMIN_ALLOW_PASSWORD=true` in the Worker's variables/secrets to sign in with the password and update your passkeys, or reset the policy in D1 with `npx wrangler d1 execute DB --remote --command "DELETE FROM settings WHERE key IN ('ADMIN_AUTH_MODE','ADMIN_PASSKEY_ONLY')"`.
+
 <details>
 <summary>CLI deployment and local development</summary>
 
@@ -222,6 +224,8 @@ Deploy command: npm run deploy
 
 `ADMIN_USERNAME` 默认为 `admin`。Turnstile 默认关闭。先在 Worker 的 Secrets 中设置 `TURNSTILE_SECRET_KEY`，再到应用后台填写对应 Site Key 并启用验证。
 
+**通行密钥（Passkey）：** 后台支持绑定 WebAuthn 通行密钥，提供三种登录模式：密码或通行密钥（默认）、密码 + 通行密钥（二次验证）、仅通行密钥（无密码）。通行密钥与注册时的访问域名（`rpId`）绑定；尚未绑定通行密钥的域名自动保持密码登录可用，防止切换域名或测试预览链接时锁死正式站。若当前域名下所有已绑定设备均丢失，可在 Worker 变量或 Secrets 中临时设置 `ADMIN_ALLOW_PASSWORD=true` 恢复密码登录进后台更换密钥，或执行 `npx wrangler d1 execute DB --remote --command "DELETE FROM settings WHERE key IN ('ADMIN_AUTH_MODE','ADMIN_PASSKEY_ONLY')"` 重置登录策略。
+
 <details>
 <summary>命令行部署与本地开发</summary>
 
@@ -330,6 +334,8 @@ Deploy command: npm run deploy
 生成したシークレットは維持してください。`CODE_HASH_PEPPER` を変更すると既存の受取コードが、`SESSION_SECRET` を変更するとセッションと署名付きトークンが無効になります。
 
 `ADMIN_USERNAME` の既定値は `admin` です。Turnstile は既定で無効です。Worker のシークレットに `TURNSTILE_SECRET_KEY` を設定し、アプリの管理画面で対応する Site Key を入力して有効化します。
+
+**パスキー（Passkey）：** 管理画面で WebAuthn パスキーを登録でき、「パスワードまたはパスキー（既定）」「パスワード + パスキー（二段階認証）」「パスキーのみ（パスワードなし）」の 3 モードを選べます。パスキーは登録時のドメイン（`rpId`）に紐づき、パスキー未登録のドメインではパスワードログインが維持されるため、ドメイン移行やプレビュー URL での設定で本番環境がロックアウトされません。登録済み端末をすべて紛失した場合は、Worker の変数またはシークレットに一時的に `ADMIN_ALLOW_PASSWORD=true` を設定してパスワードでログインするか、`npx wrangler d1 execute DB --remote --command "DELETE FROM settings WHERE key IN ('ADMIN_AUTH_MODE','ADMIN_PASSKEY_ONLY')"` で認証設定をリセットしてください。
 
 <details>
 <summary>CLI デプロイとローカル開発</summary>

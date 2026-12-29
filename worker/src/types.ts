@@ -4,6 +4,7 @@ interface SecretBindings {
   ADMIN_USERNAME?: string
   ADMIN_PASSWORD?: string
   ADMIN_PASSWORD_HASH?: string
+  ADMIN_ALLOW_PASSWORD?: string
   CODE_HASH_PEPPER?: string
   SESSION_SECRET?: string
   TURNSTILE_SECRET_KEY?: string
@@ -99,4 +100,35 @@ export interface AuditSubject {
   type: string
   name: string | null
   sizeBytes: number | null
+}
+
+export type AdminAuthMode = 'either' | 'two_factor' | 'passwordless'
+export type PasskeyAlgorithm = -8 | -7 | -257
+export type PasskeyDeviceType = 'singleDevice' | 'multiDevice'
+export type PasskeyChallengePurpose = 'register' | 'authenticate' | 'mfa'
+
+export interface AdminPasskey {
+  id: string
+  rp_id: string
+  credential_id: string
+  public_key: string
+  algorithm: PasskeyAlgorithm
+  counter: number
+  transports: string | null
+  device_type: PasskeyDeviceType
+  backed_up: number
+  aaguid: string | null
+  label: string
+  created_at: string
+  last_used_at: string | null
+}
+
+export interface AdminPasskeyChallenge {
+  id: string
+  challenge: string
+  purpose: PasskeyChallengePurpose
+  rp_id: string
+  origin: string
+  created_at: string
+  expire_at: string
 }

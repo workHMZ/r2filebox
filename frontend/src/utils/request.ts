@@ -60,6 +60,9 @@ instance.interceptors.response.use(
         error.response.status === 401 &&
         isAdminApi(error.config?.url) &&
         error.config?.url !== '/admin/login' &&
+        error.config?.url !== '/admin/passkey/login/options' &&
+        error.config?.url !== '/admin/passkey/login/verify' &&
+        error.config?.url !== '/admin/passkey/mfa/verify' &&
         !config.suppressAuthRedirect &&
         !authRedirecting
       ) {

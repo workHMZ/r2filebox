@@ -1,13 +1,27 @@
 import { Hono } from 'hono'
 import type { Context, Next } from 'hono'
-import type { Env, Share } from '../types'
+import type { AdminAuthMode, AdminPasskey, Env, PasskeyChallengePurpose, Share } from '../types'
 import { success, error } from '../lib/response'
 import { ErrorCode } from '../types/errors'
 import { signJWT, verifyJWT } from '../lib/auth'
 import { verifyPassword, verifyPlainPassword } from '../lib/password'
+import {
+  deriveAdminWebAuthnUserId,
+  generateWebAuthnChallenge,
+  MAX_ADMIN_PASSKEYS,
+  normalizePasskeyLabel,
+  parseStoredTransports,
+  resolveWebAuthnRelyingParty,
+  SUPPORTED_COSE_ALGORITHMS,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+  WEBAUTHN_CHALLENGE_TTL_MS,
+  WEBAUTHN_TIMEOUT_MS,
+  type RelyingPartyContext,
+} from '../lib/passkey'
 import { DB } from '../lib/db'
 import { R2Storage } from '../lib/r2'
-import { clamp, getRequiredSecret } from '../lib/env'
+import { boolEnv, clamp, getRequiredSecret } from '../lib/env'
 import { getClientIp } from '../lib/security'
 import { hashIp } from '../lib/code'
 import { cleanupExpiredShares } from '../lib/cleanup'
@@ -34,9 +48,46 @@ type AdminSession = JsonRecord & {
 }
 const app = new Hono<{ Bindings: Bindings, Variables: { user: AdminSession } }>()
 const MAX_LOGIN_BODY_BYTES = 8 * 1024
+const MAX_PASSKEY_BODY_BYTES = 24 * 1024
 const MAX_ADMIN_CONFIG_BODY_BYTES = 64 * 1024
+const ADMIN_SESSION_TTL_SECONDS = 12 * 60 * 60
+const PUBLIC_ADMIN_PATHS = new Set([
+  '/admin/auth-methods',
+  '/admin/login',
+  '/admin/passkey/login/options',
+  '/admin/passkey/login/verify',
+  '/admin/passkey/mfa/verify',
+])
 
 app.use('/admin/*', adminAuth)
+
+app.get('/admin/auth-methods', async (c) => {
+  try {
+    const db = new DB(c.env.DB)
+    const config = await getRuntimeConfig(c.env, db)
+    const rp = resolveWebAuthnRelyingParty(c.req.url)
+    let rpPasskeyCount = 0
+    if (rp) {
+      try {
+        rpPasskeyCount = await db.countAdminPasskeysByRpId(rp.rpId)
+      } catch (cause) {
+        if (!isMissingPasskeysTableError(cause)) throw cause
+        console.error(
+          'D1 migration 0004_admin_passkeys.sql has not been applied; falling back to password login',
+        )
+      }
+    }
+    const resolved = computeEffectiveAuthState(c.env, config.adminAuthMode, rpPasskeyCount)
+    return c.json(success({
+      auth_mode: resolved.effectiveMode,
+      password_enabled: resolved.passwordEnabled,
+      passkey_enabled: resolved.directPasskeyEnabled,
+      mfa_required: resolved.mfaRequired,
+    }))
+  } catch (e: unknown) {
+    return routeFailure(c, 'get admin auth methods', e, 'Could not load authentication methods')
+  }
+})
 
 app.post('/admin/login', async (c) => {
   try {
@@ -52,6 +103,16 @@ app.post('/admin/login', async (c) => {
     }
     const db = new DB(c.env.DB)
     const config = await getRuntimeConfig(c.env, db)
+    const rp = resolveWebAuthnRelyingParty(c.req.url)
+    const rpPasskeys = rp ? await readRpPasskeysOrEmptyOnUnmigrated(db, rp.rpId) : []
+    const authState = computeEffectiveAuthState(c.env, config.adminAuthMode, rpPasskeys.length)
+
+    if (!authState.passwordEnabled) {
+      return c.json(
+        error(ErrorCode.PASSWORD_LOGIN_DISABLED, 403, 'Password login is disabled; sign in with a passkey'),
+        403,
+      )
+    }
 
     const pepper = getRequiredSecret(c.env, 'CODE_HASH_PEPPER')
     const ipHash = await hashIp(getClientIp(c), pepper)
@@ -68,12 +129,9 @@ app.post('/admin/login', async (c) => {
       return c.json(error(ErrorCode.INVALID_CREDENTIALS, 400, 'Invalid username or password'), 400)
     }
 
-    const adminUser = c.env.ADMIN_USERNAME || 'admin'
+    const adminUser = resolveAdminUsername(c.env)
     const adminHash = c.env.ADMIN_PASSWORD_HASH
     const adminPassword = c.env.ADMIN_PASSWORD
-    if (!adminUser || adminUser.length > 256 || /[\x00-\x1f\x7f]/.test(adminUser)) {
-      throw new Error('ADMIN_USERNAME is invalid')
-    }
     if (!adminHash && !adminPassword) {
       throw new Error('Missing ADMIN_PASSWORD or ADMIN_PASSWORD_HASH secret')
     }
@@ -90,25 +148,96 @@ app.post('/admin/login', async (c) => {
       return c.json(error(ErrorCode.INVALID_CREDENTIALS, 400, 'Invalid username or password'), 400)
     }
 
+    if (authState.mfaRequired && rp) {
+      const challengePayload = await issuePasskeyAssertionChallenge(db, rp, 'mfa', rpPasskeys)
+      return c.json(success({
+        mfa_required: true,
+        ...challengePayload,
+      }, 'Second-factor verification required'))
+    }
+
     const token = await signJWT({
       sub: 'admin',
       username: adminUser,
       role: 'admin',
-      exp: Math.floor(Date.now() / 1000) + (12 * 60 * 60),
+      exp: Math.floor(Date.now() / 1000) + ADMIN_SESSION_TTL_SECONDS,
     }, sessionSecret)
 
     await writeAuditLog(db, c, 'admin_login', null, 'success', ipHash, {
       config,
       subject: { type: 'admin', name: adminUser, sizeBytes: null },
     })
-    setSessionCookie(c, 'admin_session', token, '/admin', 12 * 60 * 60)
+    setSessionCookie(c, 'admin_session', token, '/admin', ADMIN_SESSION_TTL_SECONDS)
 
     return c.json(success({
+      mfa_required: false,
       user: adminUserDto(adminUser),
     }, 'Login successful'))
   } catch (e: unknown) {
     return routeFailure(c, 'admin login', e, 'Login failed')
   }
+})
+
+app.post('/admin/passkey/login/options', async (c) => {
+  try {
+    const origin = c.req.header('Origin')
+    if (origin && !isSameOrigin(c)) {
+      return c.json(error(ErrorCode.FORBIDDEN, 403, 'Invalid request origin'), 403)
+    }
+    const rp = resolveWebAuthnRelyingParty(c.req.url)
+    if (!rp) {
+      return c.json(
+        error(ErrorCode.PASSKEY_INVALID_DOMAIN, 400, 'Passkeys require HTTPS or localhost on a valid domain'),
+        400,
+      )
+    }
+
+    const db = new DB(c.env.DB)
+    const config = await getRuntimeConfig(c.env, db)
+    const pepper = getRequiredSecret(c.env, 'CODE_HASH_PEPPER')
+    const ipHash = await hashIp(getClientIp(c), pepper)
+    const limited = await checkRateLimit(
+      c.env,
+      db,
+      'admin_passkey_options',
+      ipHash,
+      15 * 60,
+      Math.max(config.rateLimitAuthPer15Min * 2, 10),
+      false,
+    )
+    if (limited.limited) {
+      return c.json(error(ErrorCode.RATE_LIMIT_EXCEEDED, 429, 'Too many requests, please try again later'), 429)
+    }
+
+    const passkeys = await db.getAdminPasskeysByRpId(rp.rpId)
+    if (!passkeys.length) {
+      return c.json(error(ErrorCode.PASSKEY_NOT_CONFIGURED, 400, 'No passkeys are registered for this domain'), 400)
+    }
+    const authState = computeEffectiveAuthState(c.env, config.adminAuthMode, passkeys.length)
+    if (authState.mfaRequired) {
+      return c.json(
+        error(
+          ErrorCode.PASSKEY_MFA_PASSWORD_FIRST,
+          403,
+          'Password verification is required before passkey second-factor sign-in',
+        ),
+        403,
+      )
+    }
+
+    const challengePayload = await issuePasskeyAssertionChallenge(db, rp, 'authenticate', passkeys)
+    return c.json(success(challengePayload))
+  } catch (e: unknown) {
+    return routeFailure(c, 'create passkey login options', e, 'Could not start passkey login')
+  }
+})
+
+app.post('/admin/passkey/login/verify', async (c) => {
+  return verifyPasskeySignIn(c, 'authenticate')
+})
+
+app.post('/admin/passkey/mfa/verify', async (c) => {
+  return verifyPasskeySignIn(c, 'mfa')
 })
 
 app.get('/admin/session', (c) => {
@@ -249,6 +378,33 @@ app.put('/admin/config', async (c) => {
     ) {
       return c.json(error(ErrorCode.TURNSTILE_CONFIG_MISSING, 400, 'Turnstile Site Key and TURNSTILE_SECRET_KEY are required'), 400)
     }
+    const authModeTouched = settings.ADMIN_AUTH_MODE !== undefined
+    const nextAuthMode = authModeTouched
+      ? (settings.ADMIN_AUTH_MODE as AdminAuthMode)
+      : previousConfig.adminAuthMode
+    if (authModeTouched && (nextAuthMode === 'two_factor' || nextAuthMode === 'passwordless')) {
+      const rp = resolveWebAuthnRelyingParty(c.req.url)
+      if (!rp) {
+        return c.json(
+          error(ErrorCode.PASSKEY_INVALID_DOMAIN, 400, 'Passkeys require HTTPS or localhost on a valid domain'),
+          400,
+        )
+      }
+      if (await db.countAdminPasskeysByRpId(rp.rpId) === 0) {
+        return c.json(
+          error(
+            nextAuthMode === 'two_factor'
+              ? ErrorCode.PASSKEY_REQUIRED_FOR_MFA
+              : ErrorCode.PASSKEY_REQUIRED_FOR_PASSWORDLESS,
+            400,
+            nextAuthMode === 'two_factor'
+              ? 'Register at least one passkey on this domain before enabling two-factor authentication'
+              : 'Register at least one passkey on this domain before enabling passkey-only login',
+          ),
+          400,
+        )
+      }
+    }
     const pepper = getRequiredSecret(c.env, 'CODE_HASH_PEPPER')
     const ipHash = await hashIp(getClientIp(c), pepper)
     await db.upsertSettings(settings)
@@ -269,6 +425,301 @@ app.put('/admin/config', async (c) => {
     return c.json(success(adminConfigDto(config), 'Configuration saved'))
   } catch (e: unknown) {
     return routeFailure(c, 'save admin config', e, 'Could not save configuration')
+  }
+})
+
+app.get('/admin/passkeys', async (c) => {
+  try {
+    const db = new DB(c.env.DB)
+    const rp = resolveWebAuthnRelyingParty(c.req.url)
+    const currentRpId = rp?.rpId ?? null
+    const [config, items] = await Promise.all([
+      getRuntimeConfig(c.env, db),
+      db.getAdminPasskeys(),
+    ])
+    let configuredMode = config.adminAuthMode
+    if (items.length === 0 && configuredMode !== 'either') {
+      await db.upsertSettings({
+        ADMIN_AUTH_MODE: 'either',
+        ADMIN_PASSKEY_ONLY: 'false',
+      })
+      configuredMode = 'either'
+    }
+    const currentRpCount = currentRpId
+      ? items.filter((item) => item.rp_id === currentRpId).length
+      : 0
+    const authState = computeEffectiveAuthState(c.env, configuredMode, currentRpCount)
+    return c.json(success({
+      items: items.map((item) => adminPasskeyDto(item, currentRpId)),
+      current_rp_id: currentRpId,
+      current_rp_count: currentRpCount,
+      auth_mode: configuredMode,
+      effective_auth_mode: authState.effectiveMode,
+      passkey_only: authState.effectiveMode === 'passwordless',
+      max_passkeys: MAX_ADMIN_PASSKEYS,
+    }))
+  } catch (e: unknown) {
+    if (isMissingPasskeysTableError(e)) {
+      console.error('D1 migration 0004_admin_passkeys.sql has not been applied:', e)
+      return c.json(
+        error(ErrorCode.SERVICE_UNAVAILABLE, 503, 'Database migration 0004_admin_passkeys.sql is required'),
+        503,
+      )
+    }
+    return routeFailure(c, 'list admin passkeys', e, 'Could not load passkeys')
+  }
+})
+
+app.post('/admin/passkeys/register/options', async (c) => {
+  try {
+    const rp = resolveWebAuthnRelyingParty(c.req.url)
+    if (!rp) {
+      return c.json(
+        error(ErrorCode.PASSKEY_INVALID_DOMAIN, 400, 'Passkeys require HTTPS or localhost on a valid domain'),
+        400,
+      )
+    }
+
+    const db = new DB(c.env.DB)
+    const [config, totalCount, sameRpPasskeys] = await Promise.all([
+      getRuntimeConfig(c.env, db),
+      db.countAdminPasskeys(),
+      db.getAdminPasskeysByRpId(rp.rpId),
+    ])
+    if (totalCount >= MAX_ADMIN_PASSKEYS) {
+      return c.json(
+        error(ErrorCode.PASSKEY_LIMIT_REACHED, 400, 'Maximum number of registered passkeys reached'),
+        400,
+      )
+    }
+
+    const adminUser = resolveAdminUsername(c.env)
+    const pepper = getRequiredSecret(c.env, 'CODE_HASH_PEPPER')
+    const userId = await deriveAdminWebAuthnUserId(adminUser, pepper)
+    const challengeId = crypto.randomUUID()
+    const challenge = generateWebAuthnChallenge()
+    const now = Date.now()
+    await db.createPasskeyChallenge({
+      id: challengeId,
+      challenge,
+      purpose: 'register',
+      rp_id: rp.rpId,
+      origin: rp.origin,
+      created_at: new Date(now).toISOString(),
+      expire_at: new Date(now + WEBAUTHN_CHALLENGE_TTL_MS).toISOString(),
+    })
+
+    return c.json(success({
+      challenge_id: challengeId,
+      public_key: {
+        rp: {
+          name: config.appName || 'R2FileBox',
+          id: rp.rpId,
+        },
+        user: {
+          id: userId,
+          name: adminUser,
+          displayName: adminUser,
+        },
+        challenge,
+        pubKeyCredParams: SUPPORTED_COSE_ALGORITHMS.map((alg) => ({
+          type: 'public-key' as const,
+          alg,
+        })),
+        timeout: WEBAUTHN_TIMEOUT_MS,
+        attestation: 'none',
+        authenticatorSelection: {
+          residentKey: 'preferred',
+          userVerification: 'required',
+        },
+        excludeCredentials: sameRpPasskeys.map((item) => {
+          const transports = parseStoredTransports(item.transports)
+          return {
+            id: item.credential_id,
+            type: 'public-key' as const,
+            ...(transports.length ? { transports } : {}),
+          }
+        }),
+      },
+    }))
+  } catch (e: unknown) {
+    return routeFailure(c, 'create passkey registration options', e, 'Could not start passkey registration')
+  }
+})
+
+app.post('/admin/passkeys/register/verify', async (c) => {
+  try {
+    const rp = resolveWebAuthnRelyingParty(c.req.url)
+    if (!rp) {
+      return c.json(
+        error(ErrorCode.PASSKEY_INVALID_DOMAIN, 400, 'Passkeys require HTTPS or localhost on a valid domain'),
+        400,
+      )
+    }
+
+    const body = await readStructuredBody(c.req.raw, MAX_PASSKEY_BODY_BYTES)
+    const challengeId = typeof body.challenge_id === 'string' ? body.challenge_id.trim() : ''
+    const label = normalizePasskeyLabel(body.label)
+    if (!challengeId || challengeId.length > 128 || !label) {
+      return c.json(error(ErrorCode.INVALID_FORMAT, 400, 'Invalid request format'), 400)
+    }
+
+    const db = new DB(c.env.DB)
+    const [config, existingCount] = await Promise.all([
+      getRuntimeConfig(c.env, db),
+      db.countAdminPasskeys(),
+    ])
+    if (existingCount === 0 && config.adminAuthMode !== 'either') {
+      // If all rows in admin_passkeys were cleared manually in D1 while a strict
+      // policy remained in settings, clear the stale policy before registering a
+      // new first passkey so password sign-in is not silently disabled again.
+      await db.upsertSettings({
+        ADMIN_AUTH_MODE: 'either',
+        ADMIN_PASSKEY_ONLY: 'false',
+      })
+    }
+    const nowIso = new Date().toISOString()
+    const storedChallenge = await db.consumePasskeyChallenge(challengeId, 'register', nowIso)
+    if (!storedChallenge) {
+      return c.json(
+        error(ErrorCode.PASSKEY_CHALLENGE_EXPIRED, 400, 'Passkey verification timed out, please try again'),
+        400,
+      )
+    }
+    if (storedChallenge.rp_id !== rp.rpId || storedChallenge.origin !== rp.origin) {
+      return c.json(error(ErrorCode.PASSKEY_VERIFY_FAILED, 400, 'Passkey verification failed'), 400)
+    }
+
+    const verified = await verifyRegistrationResponse({
+      credential: body.credential,
+      expectedChallenge: storedChallenge.challenge,
+      expectedOrigin: storedChallenge.origin,
+      expectedRpId: storedChallenge.rp_id,
+    })
+    if (!verified) {
+      return c.json(error(ErrorCode.PASSKEY_VERIFY_FAILED, 400, 'Passkey verification failed'), 400)
+    }
+
+    const passkey: AdminPasskey = {
+      id: crypto.randomUUID(),
+      rp_id: storedChallenge.rp_id,
+      credential_id: verified.credentialId,
+      public_key: verified.publicKeyJwk,
+      algorithm: verified.algorithm,
+      counter: verified.counter,
+      transports: verified.transports.length ? JSON.stringify(verified.transports) : null,
+      device_type: verified.deviceType,
+      backed_up: verified.backedUp ? 1 : 0,
+      aaguid: verified.aaguid,
+      label,
+      created_at: nowIso,
+      last_used_at: null,
+    }
+
+    const outcome = await db.createAdminPasskey(passkey, MAX_ADMIN_PASSKEYS)
+    if (outcome === 'duplicate') {
+      return c.json(error(ErrorCode.PASSKEY_ALREADY_EXISTS, 409, 'This passkey is already registered'), 409)
+    }
+    if (outcome === 'limit') {
+      return c.json(
+        error(ErrorCode.PASSKEY_LIMIT_REACHED, 400, 'Maximum number of registered passkeys reached'),
+        400,
+      )
+    }
+
+    const pepper = getRequiredSecret(c.env, 'CODE_HASH_PEPPER')
+    const ipHash = await hashIp(getClientIp(c), pepper)
+    await writeAuditLog(db, c, 'admin_passkey_register', null, 'success', ipHash, {
+      subject: { type: 'passkey', name: label, sizeBytes: null },
+    })
+
+    return c.json(success({
+      passkey: adminPasskeyDto(passkey, rp.rpId),
+    }, 'Passkey registered'))
+  } catch (e: unknown) {
+    return routeFailure(c, 'verify passkey registration', e, 'Could not register passkey')
+  }
+})
+
+app.patch('/admin/passkeys/:id', async (c) => {
+  try {
+    const id = c.req.param('id')
+    const body = await readStructuredBody(c.req.raw, MAX_LOGIN_BODY_BYTES)
+    const label = normalizePasskeyLabel(body.label)
+    if (!label) {
+      return c.json(error(ErrorCode.INVALID_FORMAT, 400, 'Invalid request format'), 400)
+    }
+
+    const db = new DB(c.env.DB)
+    const updated = await db.updateAdminPasskeyLabel(id, label)
+    if (!updated) {
+      return c.json(error(ErrorCode.PASSKEY_NOT_FOUND, 404, 'Passkey not found'), 404)
+    }
+
+    const rp = resolveWebAuthnRelyingParty(c.req.url)
+    const pepper = getRequiredSecret(c.env, 'CODE_HASH_PEPPER')
+    const ipHash = await hashIp(getClientIp(c), pepper)
+    await writeAuditLog(db, c, 'admin_passkey_rename', null, 'success', ipHash, {
+      subject: { type: 'passkey', name: label, sizeBytes: null },
+    })
+
+    return c.json(success({
+      passkey: adminPasskeyDto(updated, rp?.rpId ?? null),
+    }, 'Passkey updated'))
+  } catch (e: unknown) {
+    return routeFailure(c, 'rename admin passkey', e, 'Could not update passkey')
+  }
+})
+
+app.delete('/admin/passkeys/:id', async (c) => {
+  try {
+    const id = c.req.param('id')
+    const db = new DB(c.env.DB)
+    const [config, existing] = await Promise.all([
+      getRuntimeConfig(c.env, db),
+      db.getAdminPasskeyById(id),
+    ])
+    if (!existing) {
+      return c.json(error(ErrorCode.PASSKEY_NOT_FOUND, 404, 'Passkey not found'), 404)
+    }
+
+    const rp = resolveWebAuthnRelyingParty(c.req.url)
+    const protectedRpId =
+      config.adminAuthMode !== 'either' && (!rp || existing.rp_id === rp.rpId)
+        ? existing.rp_id
+        : null
+    const outcome = await db.deleteAdminPasskey(id, protectedRpId)
+    if (outcome === 'not_found') {
+      return c.json(error(ErrorCode.PASSKEY_NOT_FOUND, 404, 'Passkey not found'), 404)
+    }
+    if (outcome === 'last_protected') {
+      return c.json(
+        error(
+          ErrorCode.LAST_PASSKEY_PROTECTED,
+          400,
+          'Switch sign-in policy back to password or passkey before removing the last passkey for this domain',
+        ),
+        400,
+      )
+    }
+
+    if (config.adminAuthMode !== 'either' && await db.countAdminPasskeys() === 0) {
+      await db.upsertSettings({
+        ADMIN_AUTH_MODE: 'either',
+        ADMIN_PASSKEY_ONLY: 'false',
+      })
+    }
+
+    const pepper = getRequiredSecret(c.env, 'CODE_HASH_PEPPER')
+    const ipHash = await hashIp(getClientIp(c), pepper)
+    await writeAuditLog(db, c, 'admin_passkey_delete', null, 'success', ipHash, {
+      config,
+      subject: { type: 'passkey', name: existing.label, sizeBytes: null },
+    })
+
+    return c.json(success(null, 'Passkey deleted'))
+  } catch (e: unknown) {
+    return routeFailure(c, 'delete admin passkey', e, 'Could not delete passkey')
   }
 })
 
@@ -327,7 +778,7 @@ app.get('/admin/maintenance/system-info', (c) => {
     runtime: 'Cloudflare Workers',
     platform: 'V8 isolate',
     storage: 'D1 + R2 + Workers Rate Limiting',
-    version: c.env.APP_VERSION || '2.9.2',
+    version: c.env.APP_VERSION || '2.10.0',
     r2_bucket_name: c.env.R2_BUCKET_NAME || null,
     d1_database_name: c.env.D1_DATABASE_NAME || null,
   }))
@@ -368,7 +819,7 @@ app.post('/admin/maintenance/clean-expired', async (c) => {
 })
 
 async function adminAuth(c: Context<{ Bindings: Bindings, Variables: { user: AdminSession } }>, next: Next) {
-  if (c.req.path === '/admin/login') {
+  if (PUBLIC_ADMIN_PATHS.has(c.req.path)) {
     return next()
   }
 
@@ -394,12 +845,257 @@ async function adminAuth(c: Context<{ Bindings: Bindings, Variables: { user: Adm
   await next()
 }
 
+function resolveAdminUsername(env: Env): string {
+  const adminUser = env.ADMIN_USERNAME || 'admin'
+  if (!adminUser || adminUser.length > 256 || /[\x00-\x1f\x7f]/.test(adminUser)) {
+    throw new Error('ADMIN_USERNAME is invalid')
+  }
+  return adminUser
+}
+
 function adminUserDto(username: string) {
   return {
     id: 'admin',
     username,
     nickname: 'Admin',
     role: 'admin' as const,
+  }
+}
+
+function adminPasskeyDto(passkey: AdminPasskey, currentRpId: string | null) {
+  return {
+    id: passkey.id,
+    rp_id: passkey.rp_id,
+    current_rp: currentRpId !== null && passkey.rp_id === currentRpId,
+    label: passkey.label,
+    algorithm: passkey.algorithm,
+    transports: parseStoredTransports(passkey.transports),
+    device_type: passkey.device_type,
+    backed_up: passkey.backed_up === 1,
+    created_at: passkey.created_at,
+    last_used_at: passkey.last_used_at,
+  }
+}
+
+function computeEffectiveAuthState(
+  env: Env,
+  configuredMode: AdminAuthMode,
+  rpPasskeyCount: number,
+): {
+  effectiveMode: AdminAuthMode
+  passwordEnabled: boolean
+  directPasskeyEnabled: boolean
+  mfaRequired: boolean
+} {
+  const emergencyPasswordOverride = boolEnv(env.ADMIN_ALLOW_PASSWORD, false)
+  const passkeyAvailable = rpPasskeyCount > 0
+  const effectiveMode: AdminAuthMode = (!passkeyAvailable || emergencyPasswordOverride)
+    ? 'either'
+    : configuredMode
+  return {
+    effectiveMode,
+    passwordEnabled: effectiveMode !== 'passwordless',
+    directPasskeyEnabled: passkeyAvailable && effectiveMode !== 'two_factor',
+    mfaRequired: passkeyAvailable && effectiveMode === 'two_factor',
+  }
+}
+
+async function readRpPasskeysOrEmptyOnUnmigrated(db: DB, rpId: string): Promise<AdminPasskey[]> {
+  try {
+    return await db.getAdminPasskeysByRpId(rpId)
+  } catch (cause) {
+    if (!isMissingPasskeysTableError(cause)) throw cause
+    console.error('D1 migration 0004_admin_passkeys.sql has not been applied; treating passkeys as empty')
+    return []
+  }
+}
+
+function isMissingPasskeysTableError(cause: unknown): boolean {
+  const message = cause instanceof Error ? cause.message : String(cause)
+  return message.includes('no such table: admin_passkeys')
+}
+
+async function issuePasskeyAssertionChallenge(
+  db: DB,
+  rp: RelyingPartyContext,
+  purpose: Extract<PasskeyChallengePurpose, 'authenticate' | 'mfa'>,
+  passkeys: AdminPasskey[],
+) {
+  const challengeId = crypto.randomUUID()
+  const challenge = generateWebAuthnChallenge()
+  const now = Date.now()
+  await db.createPasskeyChallenge({
+    id: challengeId,
+    challenge,
+    purpose,
+    rp_id: rp.rpId,
+    origin: rp.origin,
+    created_at: new Date(now).toISOString(),
+    expire_at: new Date(now + WEBAUTHN_CHALLENGE_TTL_MS).toISOString(),
+  })
+  return {
+    challenge_id: challengeId,
+    public_key: {
+      challenge,
+      rpId: rp.rpId,
+      timeout: WEBAUTHN_TIMEOUT_MS,
+      userVerification: 'required' as const,
+      allowCredentials: passkeys.map((item) => {
+        const transports = parseStoredTransports(item.transports)
+        return {
+          id: item.credential_id,
+          type: 'public-key' as const,
+          ...(transports.length ? { transports } : {}),
+        }
+      }),
+    },
+  }
+}
+
+async function verifyPasskeySignIn(
+  c: Context<{ Bindings: Bindings, Variables: { user: AdminSession } }>,
+  purpose: Extract<PasskeyChallengePurpose, 'authenticate' | 'mfa'>,
+) {
+  const auditAction = purpose === 'mfa' ? 'admin_passkey_mfa_login' : 'admin_passkey_login'
+  try {
+    const origin = c.req.header('Origin')
+    if (origin && !isSameOrigin(c)) {
+      return c.json(error(ErrorCode.FORBIDDEN, 403, 'Invalid request origin'), 403)
+    }
+    const rp = resolveWebAuthnRelyingParty(c.req.url)
+    if (!rp) {
+      return c.json(
+        error(ErrorCode.PASSKEY_INVALID_DOMAIN, 400, 'Passkeys require HTTPS or localhost on a valid domain'),
+        400,
+      )
+    }
+
+    const body = await readStructuredBody(c.req.raw, MAX_PASSKEY_BODY_BYTES)
+    const db = new DB(c.env.DB)
+    const config = await getRuntimeConfig(c.env, db)
+    const pepper = getRequiredSecret(c.env, 'CODE_HASH_PEPPER')
+    const ipHash = await hashIp(getClientIp(c), pepper)
+    const limited = await checkRateLimit(
+      c.env,
+      db,
+      'admin_login',
+      ipHash,
+      15 * 60,
+      config.rateLimitAuthPer15Min,
+      false,
+    )
+    if (limited.limited) {
+      return c.json(error(ErrorCode.RATE_LIMIT_EXCEEDED, 429, 'Too many requests, please try again later'), 429)
+    }
+
+    if (purpose === 'authenticate') {
+      const rpCount = await db.countAdminPasskeysByRpId(rp.rpId)
+      const authState = computeEffectiveAuthState(c.env, config.adminAuthMode, rpCount)
+      if (authState.mfaRequired) {
+        return c.json(
+          error(
+            ErrorCode.PASSKEY_MFA_PASSWORD_FIRST,
+            403,
+            'Password verification is required before passkey second-factor sign-in',
+          ),
+          403,
+        )
+      }
+    }
+
+    const challengeId = typeof body.challenge_id === 'string' ? body.challenge_id.trim() : ''
+    if (!challengeId || challengeId.length > 128) {
+      return c.json(error(ErrorCode.INVALID_FORMAT, 400, 'Invalid request format'), 400)
+    }
+
+    const adminUser = resolveAdminUsername(c.env)
+    const sessionSecret = getRequiredSecret(c.env, 'SESSION_SECRET')
+
+    const nowIso = new Date().toISOString()
+    const storedChallenge = await db.consumePasskeyChallenge(challengeId, purpose, nowIso)
+    if (!storedChallenge) {
+      return c.json(
+        error(ErrorCode.PASSKEY_CHALLENGE_EXPIRED, 400, 'Passkey verification timed out, please try again'),
+        400,
+      )
+    }
+    if (storedChallenge.rp_id !== rp.rpId || storedChallenge.origin !== rp.origin) {
+      return c.json(error(ErrorCode.PASSKEY_VERIFY_FAILED, 401, 'Passkey verification failed'), 401)
+    }
+
+    const credentialRecord = asRecord(body.credential)
+    const credentialId = typeof credentialRecord?.id === 'string' ? credentialRecord.id : ''
+    if (!credentialId || credentialId.length > 2048) {
+      return c.json(error(ErrorCode.PASSKEY_VERIFY_FAILED, 401, 'Passkey verification failed'), 401)
+    }
+
+    const passkey = await db.getAdminPasskeyByCredentialId(credentialId)
+    if (!passkey || passkey.rp_id !== rp.rpId) {
+      return c.json(error(ErrorCode.PASSKEY_VERIFY_FAILED, 401, 'Passkey verification failed'), 401)
+    }
+
+    const verified = await verifyAuthenticationResponse({
+      credential: body.credential,
+      expectedChallenge: storedChallenge.challenge,
+      expectedOrigin: storedChallenge.origin,
+      expectedRpId: storedChallenge.rp_id,
+      storedCredentialId: passkey.credential_id,
+      storedPublicKeyJwk: passkey.public_key,
+      storedAlgorithm: passkey.algorithm,
+      storedCounter: passkey.counter,
+    })
+    if (!verified.ok) {
+      if (verified.reason === 'counter_regression') {
+        console.warn('Rejected admin passkey assertion due to non-advancing signCount', {
+          passkeyId: passkey.id,
+          rpId: passkey.rp_id,
+          storedCounter: passkey.counter,
+        })
+        await writeAuditLog(db, c, 'admin_passkey_clone_rejected', null, 'failed', ipHash, {
+          config,
+          subject: { type: 'passkey', name: passkey.label, sizeBytes: null },
+        })
+      } else {
+        await writeAuditLog(db, c, auditAction, null, 'failed', ipHash, {
+          config,
+          subject: { type: 'passkey', name: passkey.label, sizeBytes: null },
+        })
+      }
+      return c.json(error(ErrorCode.PASSKEY_VERIFY_FAILED, 401, 'Passkey verification failed'), 401)
+    }
+
+    const counterUpdated = await db.touchAdminPasskeyUsage(
+      passkey.id,
+      verified.assertion.nextCounter,
+      verified.assertion.backedUp ? 1 : 0,
+      nowIso,
+    )
+    if (!counterUpdated) {
+      await writeAuditLog(db, c, 'admin_passkey_clone_rejected', null, 'failed', ipHash, {
+        config,
+        subject: { type: 'passkey', name: passkey.label, sizeBytes: null },
+      })
+      return c.json(error(ErrorCode.PASSKEY_VERIFY_FAILED, 401, 'Passkey verification failed'), 401)
+    }
+
+    const token = await signJWT({
+      sub: 'admin',
+      username: adminUser,
+      role: 'admin',
+      exp: Math.floor(Date.now() / 1000) + ADMIN_SESSION_TTL_SECONDS,
+    }, sessionSecret)
+
+    await writeAuditLog(db, c, auditAction, null, 'success', ipHash, {
+      config,
+      subject: { type: 'passkey', name: passkey.label, sizeBytes: null },
+    })
+    setSessionCookie(c, 'admin_session', token, '/admin', ADMIN_SESSION_TTL_SECONDS)
+
+    return c.json(success({
+      user: adminUserDto(adminUser),
+    }, 'Login successful'))
+  } catch (e: unknown) {
+    return routeFailure(c, `verify passkey ${purpose}`, e, 'Login failed')
   }
 }
 
@@ -464,6 +1160,8 @@ function adminConfigDto(config: RuntimeConfig) {
     security: {
       enable_audit_log: config.enableAuditLog ? 1 : 0,
       enable_access_log: config.enableAccessLog ? 1 : 0,
+      auth_mode: config.adminAuthMode,
+      passkey_only: config.adminPasskeyOnly ? 1 : 0,
       require_turnstile: config.requireTurnstile ? 1 : 0,
       turnstile_site_key: config.turnstileSiteKey || '',
     },
@@ -525,6 +1223,22 @@ function settingsFromAdminConfig(config: JsonRecord, previousConfig: RuntimeConf
   if (security) {
     setBoolean(settings, 'ENABLE_AUDIT_LOG', security.enable_audit_log)
     setBoolean(settings, 'ENABLE_ACCESS_LOG', security.enable_access_log)
+    if (
+      security.auth_mode === 'either' ||
+      security.auth_mode === 'two_factor' ||
+      security.auth_mode === 'passwordless'
+    ) {
+      settings.ADMIN_AUTH_MODE = security.auth_mode
+      settings.ADMIN_PASSKEY_ONLY = security.auth_mode === 'passwordless' ? 'true' : 'false'
+    } else if (security.passkey_only !== undefined && security.passkey_only !== null) {
+      const passkeyOnly =
+        security.passkey_only === true ||
+        security.passkey_only === 1 ||
+        security.passkey_only === '1' ||
+        security.passkey_only === 'true'
+      settings.ADMIN_AUTH_MODE = passkeyOnly ? 'passwordless' : 'either'
+      settings.ADMIN_PASSKEY_ONLY = passkeyOnly ? 'true' : 'false'
+    }
     setBoolean(settings, 'REQUIRE_TURNSTILE', security.require_turnstile)
     if (typeof security.turnstile_site_key === 'string') {
       settings.TURNSTILE_SITE_KEY = security.turnstile_site_key.trim()

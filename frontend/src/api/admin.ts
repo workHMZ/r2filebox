@@ -23,9 +23,22 @@ export interface AdminUser {
   role: 'admin'
 }
 
+export type AdminAuthMode = 'either' | 'two_factor' | 'passwordless'
+
 interface AdminSessionData {
   user: AdminUser
 }
+
+export type AdminLoginResponseData =
+  | {
+      mfa_required?: false
+      user: AdminUser
+    }
+  | {
+      mfa_required: true
+      challenge_id: string
+      public_key: import('@/utils/passkey').PasskeyRequestOptionsJSON
+    }
 
 export interface AdminShare {
   id: string
@@ -71,9 +84,41 @@ export interface AdminConfig {
   security: {
     enable_audit_log: number
     enable_access_log: number
+    auth_mode?: AdminAuthMode
+    passkey_only?: number
     require_turnstile: number
     turnstile_site_key: string
   }
+}
+
+export interface AdminAuthMethods {
+  auth_mode: AdminAuthMode
+  password_enabled: boolean
+  passkey_enabled: boolean
+  mfa_required: boolean
+}
+
+export interface AdminPasskeyItem {
+  id: string
+  rp_id: string
+  current_rp: boolean
+  label: string
+  algorithm: number
+  transports: string[]
+  device_type: 'singleDevice' | 'multiDevice'
+  backed_up: boolean
+  created_at: string
+  last_used_at: string | null
+}
+
+export interface AdminPasskeysData {
+  items: AdminPasskeyItem[]
+  current_rp_id: string | null
+  current_rp_count: number
+  auth_mode: AdminAuthMode
+  effective_auth_mode: AdminAuthMode
+  passkey_only: boolean
+  max_passkeys: number
 }
 
 interface AdminSystemInfo {
@@ -116,12 +161,85 @@ interface AuditLogsData {
 }
 
 export const adminApi = {
-  login: (data: { username: string; password: string }) => request<ApiResponse<AdminSessionData>>({
+  getAuthMethods: () => request<ApiResponse<AdminAuthMethods>>({
+    url: '/admin/auth-methods',
+    method: 'GET',
+    suppressErrorMessage: true,
+    suppressAuthRedirect: true,
+  }),
+
+  login: (data: { username: string; password: string }) => request<ApiResponse<AdminLoginResponseData>>({
     url: '/admin/login',
     method: 'POST',
     data,
     suppressErrorMessage: true,
     suppressAuthRedirect: true,
+  }),
+
+  getPasskeyLoginOptions: () => request<ApiResponse<{
+    challenge_id: string
+    public_key: import('@/utils/passkey').PasskeyRequestOptionsJSON
+  }>>({
+    url: '/admin/passkey/login/options',
+    method: 'POST',
+    suppressErrorMessage: true,
+    suppressAuthRedirect: true,
+  }),
+
+  verifyPasskeyLogin: (data: {
+    challenge_id: string
+    credential: import('@/utils/passkey').PasskeyAuthenticationResponseJSON
+  }) => request<ApiResponse<AdminSessionData>>({
+    url: '/admin/passkey/login/verify',
+    method: 'POST',
+    data,
+    suppressErrorMessage: true,
+    suppressAuthRedirect: true,
+  }),
+
+  verifyPasskeyMfa: (data: {
+    challenge_id: string
+    credential: import('@/utils/passkey').PasskeyAuthenticationResponseJSON
+  }) => request<ApiResponse<AdminSessionData>>({
+    url: '/admin/passkey/mfa/verify',
+    method: 'POST',
+    data,
+    suppressErrorMessage: true,
+    suppressAuthRedirect: true,
+  }),
+
+  getPasskeys: () => request<ApiResponse<AdminPasskeysData>>({
+    url: '/admin/passkeys',
+    method: 'GET',
+  }),
+
+  getPasskeyRegisterOptions: () => request<ApiResponse<{
+    challenge_id: string
+    public_key: import('@/utils/passkey').PasskeyCreationOptionsJSON
+  }>>({
+    url: '/admin/passkeys/register/options',
+    method: 'POST',
+  }),
+
+  verifyPasskeyRegister: (data: {
+    challenge_id: string
+    label: string
+    credential: import('@/utils/passkey').PasskeyRegistrationResponseJSON
+  }) => request<ApiResponse<{ passkey: AdminPasskeyItem }>>({
+    url: '/admin/passkeys/register/verify',
+    method: 'POST',
+    data,
+  }),
+
+  renamePasskey: (id: string, label: string) => request<ApiResponse<{ passkey: AdminPasskeyItem }>>({
+    url: `/admin/passkeys/${encodeURIComponent(id)}`,
+    method: 'PATCH',
+    data: { label },
+  }),
+
+  deletePasskey: (id: string) => request<ApiResponse<void>>({
+    url: `/admin/passkeys/${encodeURIComponent(id)}`,
+    method: 'DELETE',
   }),
 
   getSession: () => request<ApiResponse<AdminSessionData>>({

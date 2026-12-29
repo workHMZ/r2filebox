@@ -1,4 +1,4 @@
-import type { Env } from '../types'
+import type { AdminAuthMode, Env } from '../types'
 import { DB } from './db'
 import { boolEnv, clamp, intEnv } from './env'
 
@@ -24,6 +24,8 @@ export interface RuntimeConfig {
   enableAuditLog: boolean
   enableAccessLog: boolean
   enableNativeRateLimit: boolean
+  adminAuthMode: AdminAuthMode
+  adminPasskeyOnly: boolean
   requireTurnstile: boolean
   turnstileSiteKey?: string
   rateLimitUploadPerMinute: number
@@ -62,6 +64,8 @@ function buildRuntimeConfig(env: Env, settings: Record<string, string> = {}): Ru
     MAX_UPLOAD_BYTES_LIMIT,
   )
 
+  const adminAuthMode = parseAdminAuthMode(settings.ADMIN_AUTH_MODE, settings.ADMIN_PASSKEY_ONLY)
+
   return {
     appName: stringValue(settings.APP_NAME, 'R2FileBox'),
     appDescription: stringValue(settings.APP_DESCRIPTION, 'Private code-based file sharing on Cloudflare R2'),
@@ -79,6 +83,8 @@ function buildRuntimeConfig(env: Env, settings: Record<string, string> = {}): Ru
     enableAuditLog: booleanValue(settings.ENABLE_AUDIT_LOG, true),
     enableAccessLog: booleanValue(settings.ENABLE_ACCESS_LOG, false),
     enableNativeRateLimit: booleanValue(settings.ENABLE_NATIVE_RATE_LIMIT, true),
+    adminAuthMode,
+    adminPasskeyOnly: adminAuthMode === 'passwordless',
     requireTurnstile: booleanValue(settings.REQUIRE_TURNSTILE, env.REQUIRE_TURNSTILE, false),
     turnstileSiteKey: stringValue(settings.TURNSTILE_SITE_KEY, '', env.TURNSTILE_SITE_KEY) || undefined,
     rateLimitUploadPerMinute: clamp(numberValue(settings.RATE_LIMIT_UPLOAD_PER_MINUTE, 10), 1, 600),
@@ -87,6 +93,13 @@ function buildRuntimeConfig(env: Env, settings: Record<string, string> = {}): Ru
     rateLimitDownloadPerMinute: clamp(numberValue(settings.RATE_LIMIT_DOWNLOAD_PER_MINUTE, 120), 1, 2000),
     rateLimitAuthPer15Min: clamp(numberValue(settings.RATE_LIMIT_AUTH_PER_15_MIN, 20), 1, 300),
   }
+}
+
+function parseAdminAuthMode(modeSetting: string | undefined, legacyPasskeyOnly: string | undefined): AdminAuthMode {
+  if (modeSetting === 'either' || modeSetting === 'two_factor' || modeSetting === 'passwordless') {
+    return modeSetting
+  }
+  return booleanValue(legacyPasskeyOnly, false) ? 'passwordless' : 'either'
 }
 
 function stringValue(setting: string | undefined, fallback: string, deploymentValue?: string): string {

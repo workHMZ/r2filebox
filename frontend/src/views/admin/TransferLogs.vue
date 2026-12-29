@@ -185,6 +185,12 @@ const stats = reactive({
 const getActionLabel = (action: string): string => {
   const keys: Record<string, string> = {
     admin_login: 'logs.action.adminLogin',
+    admin_passkey_login: 'logs.action.adminPasskeyLogin',
+    admin_passkey_mfa_login: 'logs.action.adminPasskeyMfaLogin',
+    admin_passkey_clone_rejected: 'logs.action.adminPasskeyCloneRejected',
+    admin_passkey_register: 'logs.action.adminPasskeyRegister',
+    admin_passkey_rename: 'logs.action.adminPasskeyRename',
+    admin_passkey_delete: 'logs.action.adminPasskeyDelete',
     admin_logout: 'logs.action.adminLogout',
     admin_update_config: 'logs.action.configUpdated',
     admin_delete_share: 'logs.action.adminDeleteShare',
@@ -207,6 +213,12 @@ type TagType = 'primary' | 'success' | 'warning' | 'danger' | 'info'
 const getActionType = (action: string): TagType => {
   const types: Record<string, TagType> = {
     admin_login: 'warning',
+    admin_passkey_login: 'warning',
+    admin_passkey_mfa_login: 'warning',
+    admin_passkey_clone_rejected: 'danger',
+    admin_passkey_register: 'success',
+    admin_passkey_rename: 'info',
+    admin_passkey_delete: 'danger',
     admin_logout: 'info',
     admin_update_config: 'warning',
     admin_delete_share: 'danger',

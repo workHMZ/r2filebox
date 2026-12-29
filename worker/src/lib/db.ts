@@ -1,4 +1,7 @@
 import type {
+  AdminPasskey,
+  AdminPasskeyChallenge,
+  PasskeyChallengePurpose,
   Share,
   AuditLog,
   FileBlob,
@@ -982,6 +985,177 @@ export class DB {
     `).bind(key, value, now)))
     // The writer re-reads the effective configuration straight after this.
     this.settingsRead = null
+  }
+
+  async countAdminPasskeys(): Promise<number> {
+    const row = await this.db.prepare('SELECT COUNT(*) AS count FROM admin_passkeys')
+      .first<{ count: number | null }>()
+    return Number(row?.count || 0)
+  }
+
+  async countAdminPasskeysByRpId(rpId: string): Promise<number> {
+    const row = await this.db.prepare('SELECT COUNT(*) AS count FROM admin_passkeys WHERE rp_id = ?')
+      .bind(rpId)
+      .first<{ count: number | null }>()
+    return Number(row?.count || 0)
+  }
+
+  async getAdminPasskeys(): Promise<AdminPasskey[]> {
+    const { results } = await this.db.prepare(
+      'SELECT * FROM admin_passkeys ORDER BY created_at DESC, id DESC',
+    ).all<AdminPasskey>()
+    return results || []
+  }
+
+  async getAdminPasskeysByRpId(rpId: string): Promise<AdminPasskey[]> {
+    const { results } = await this.db.prepare(
+      'SELECT * FROM admin_passkeys WHERE rp_id = ? ORDER BY created_at DESC, id DESC',
+    ).bind(rpId).all<AdminPasskey>()
+    return results || []
+  }
+
+  async getAdminPasskeyById(id: string): Promise<AdminPasskey | null> {
+    return await this.db.prepare('SELECT * FROM admin_passkeys WHERE id = ?')
+      .bind(id)
+      .first<AdminPasskey>()
+  }
+
+  async getAdminPasskeyByCredentialId(credentialId: string): Promise<AdminPasskey | null> {
+    return await this.db.prepare('SELECT * FROM admin_passkeys WHERE credential_id = ?')
+      .bind(credentialId)
+      .first<AdminPasskey>()
+  }
+
+  async createAdminPasskey(
+    passkey: AdminPasskey,
+    maxPasskeys: number,
+  ): Promise<'created' | 'duplicate' | 'limit'> {
+    const created = await this.db.prepare(`
+      INSERT INTO admin_passkeys (
+        id, rp_id, credential_id, public_key, algorithm, counter, transports,
+        device_type, backed_up, aaguid, label, created_at, last_used_at
+      )
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE (SELECT COUNT(*) FROM admin_passkeys) < ?
+        AND NOT EXISTS (SELECT 1 FROM admin_passkeys WHERE credential_id = ?)
+      RETURNING id
+    `).bind(
+      passkey.id,
+      passkey.rp_id,
+      passkey.credential_id,
+      passkey.public_key,
+      passkey.algorithm,
+      passkey.counter,
+      passkey.transports,
+      passkey.device_type,
+      passkey.backed_up,
+      passkey.aaguid,
+      passkey.label,
+      passkey.created_at,
+      passkey.last_used_at,
+      maxPasskeys,
+      passkey.credential_id,
+    ).first<{ id: string }>()
+    if (created?.id === passkey.id) return 'created'
+    const duplicate = await this.getAdminPasskeyByCredentialId(passkey.credential_id)
+    return duplicate ? 'duplicate' : 'limit'
+  }
+
+  async updateAdminPasskeyLabel(id: string, label: string): Promise<AdminPasskey | null> {
+    return await this.db.prepare(`
+      UPDATE admin_passkeys
+      SET label = ?
+      WHERE id = ?
+      RETURNING *
+    `).bind(label, id).first<AdminPasskey>()
+  }
+
+  async touchAdminPasskeyUsage(
+    id: string,
+    nextCounter: number,
+    backedUp: number,
+    usedAt: string,
+  ): Promise<boolean> {
+    const updated = await this.db.prepare(`
+      UPDATE admin_passkeys
+      SET counter = ?, backed_up = ?, last_used_at = ?
+      WHERE id = ?
+        AND ((counter = 0 AND ? = 0) OR ? > counter)
+      RETURNING id
+    `).bind(nextCounter, backedUp, usedAt, id, nextCounter, nextCounter).first<{ id: string }>()
+    return updated?.id === id
+  }
+
+  async deleteAdminPasskey(
+    id: string,
+    protectedRpId: string | null,
+  ): Promise<'deleted' | 'not_found' | 'last_protected'> {
+    const deleted = await this.db.prepare(`
+      DELETE FROM admin_passkeys
+      WHERE id = ?
+        AND (
+          ? IS NULL
+          OR (SELECT COUNT(*) FROM admin_passkeys WHERE rp_id = ? AND id != ?) >= 1
+        )
+      RETURNING id
+    `).bind(id, protectedRpId, protectedRpId, id).first<{ id: string }>()
+    if (deleted?.id === id) return 'deleted'
+    const existing = await this.getAdminPasskeyById(id)
+    return existing ? 'last_protected' : 'not_found'
+  }
+
+  async createPasskeyChallenge(challenge: AdminPasskeyChallenge): Promise<void> {
+    await this.db.batch([
+      this.db.prepare(`
+        DELETE FROM admin_passkey_challenges
+        WHERE rowid IN (
+          SELECT rowid FROM admin_passkey_challenges
+          WHERE expire_at <= ?
+          ORDER BY expire_at ASC
+          LIMIT 100
+        )
+      `).bind(challenge.created_at),
+      this.db.prepare(`
+        INSERT INTO admin_passkey_challenges (
+          id, challenge, purpose, rp_id, origin, created_at, expire_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        challenge.id,
+        challenge.challenge,
+        challenge.purpose,
+        challenge.rp_id,
+        challenge.origin,
+        challenge.created_at,
+        challenge.expire_at,
+      ),
+    ])
+  }
+
+  async purgeExpiredPasskeyChallenges(before: string, limit: number = 1000): Promise<number> {
+    const result = await this.db.prepare(`
+      DELETE FROM admin_passkey_challenges
+      WHERE rowid IN (
+        SELECT rowid FROM admin_passkey_challenges
+        WHERE expire_at <= ?
+        ORDER BY expire_at ASC
+        LIMIT ?
+      )
+    `).bind(before, boundedPurgeLimit(limit)).run()
+    return result.meta.changes || 0
+  }
+
+  async consumePasskeyChallenge(
+    id: string,
+    purpose: PasskeyChallengePurpose,
+    nowIso: string,
+  ): Promise<AdminPasskeyChallenge | null> {
+    return await this.db.prepare(`
+      DELETE FROM admin_passkey_challenges
+      WHERE id = ?
+        AND purpose = ?
+        AND expire_at > ?
+      RETURNING *
+    `).bind(id, purpose, nowIso).first<AdminPasskeyChallenge>()
   }
 
 }

@@ -95,3 +95,63 @@ test('0003 migrates 2.4 data to physical blob accounting and keeps old Workers c
     db.close()
   }
 })
+
+test('0004 adds admin passkey and single-use challenge tables without disturbing storage accounting', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec(migrationSql('0001_init.sql'))
+    db.exec(migrationSql('0002_reliability.sql'))
+    db.exec(migrationSql('0003_instant_upload.sql'))
+    db.exec(migrationSql('0004_admin_passkeys.sql'))
+
+    const now = '2026-12-28T00:00:00.000Z'
+    const future = '2026-12-28T00:05:00.000Z'
+    db.prepare(`
+      INSERT INTO admin_passkeys (
+        id, rp_id, credential_id, public_key, algorithm, counter, transports,
+        device_type, backed_up, aaguid, label, created_at, last_used_at
+      ) VALUES (?, ?, ?, ?, -7, 0, '["internal","hybrid"]', 'multiDevice', 1, ?, 'MacBook Touch ID', ?, NULL)
+    `).run('pk-1', 'example.test', 'cred-base64url-1', '{"kty":"EC"}', '00000000-0000-0000-0000-000000000000', now)
+
+    db.prepare(`
+      INSERT INTO admin_passkey_challenges (
+        id, challenge, purpose, rp_id, origin, created_at, expire_at
+      ) VALUES ('ch-1', 'nonce-1', 'authenticate', 'example.test', 'https://example.test', ?, ?)
+    `).run(now, future)
+
+    db.prepare(`
+      INSERT INTO admin_passkey_challenges (
+        id, challenge, purpose, rp_id, origin, created_at, expire_at
+      ) VALUES ('ch-mfa', 'nonce-mfa', 'mfa', 'example.test', 'https://example.test', ?, ?)
+    `).run(now, future)
+
+    assert.throws(() => {
+      db.prepare(`
+        INSERT INTO admin_passkeys (
+          id, rp_id, credential_id, public_key, algorithm, counter, device_type, backed_up, label, created_at
+        ) VALUES ('pk-bad-alg', 'example.test', 'cred-bad', '{}', -999, 0, 'singleDevice', 0, 'Invalid Alg', ?)
+      `).run(now)
+    })
+
+    assert.throws(() => {
+      db.prepare(`
+        INSERT INTO admin_passkeys (
+          id, rp_id, credential_id, public_key, algorithm, counter, device_type, backed_up, label, created_at
+        ) VALUES ('pk-no-rp', NULL, 'cred-no-rp', '{}', -7, 0, 'singleDevice', 0, 'Missing RP', ?)
+      `).run(now)
+    })
+
+    assert.throws(() => {
+      db.prepare(`
+        INSERT INTO admin_passkey_challenges (
+          id, challenge, purpose, rp_id, origin, created_at, expire_at
+        ) VALUES ('ch-bad', 'nonce-2', 'unknown', 'example.test', 'https://example.test', ?, ?)
+      `).run(now, future)
+    })
+
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM admin_passkeys').get().c, 1)
+    assert.equal(db.prepare('SELECT active_bytes FROM storage_usage WHERE id = 1').get().active_bytes, 0)
+  } finally {
+    db.close()
+  }
+})

@@ -236,9 +236,18 @@ async function runCleanupPass(
       new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString(),
       HISTORY_PURGE_BATCH_SIZE,
     ),
+    dbClient.purgeExpiredPasskeyChallenges(
+      new Date().toISOString(),
+      HISTORY_PURGE_BATCH_SIZE,
+    ),
   ])
-  const [purgedCounters, purgedAuditLogs, purgedShares] = purgeResults.map((result) => {
+  const [purgedCounters, purgedAuditLogs, purgedShares, purgedChallenges] = purgeResults.map((result, index) => {
     if (result.status === 'fulfilled') return result.value
+    // Older local test schemas may omit the optional passkey challenge table;
+    // ignore missing-table errors on that auxiliary purge while counting real D1 failures.
+    if (index === 3 && isMissingSqliteTableError(result.reason, 'admin_passkey_challenges')) {
+      return 0
+    }
     failures++
     console.error('Failed to purge cleanup history:', result.reason)
     return 0
@@ -254,7 +263,8 @@ async function runCleanupPass(
     (cleanupJobs.length >= outboxLimit && removedJobs > 0) ||
     purgedCounters >= HISTORY_PURGE_BATCH_SIZE ||
     purgedAuditLogs >= HISTORY_PURGE_BATCH_SIZE ||
-    purgedShares >= HISTORY_PURGE_BATCH_SIZE
+    purgedShares >= HISTORY_PURGE_BATCH_SIZE ||
+    purgedChallenges >= HISTORY_PURGE_BATCH_SIZE
 
   return {
     processed,
@@ -266,4 +276,9 @@ async function runCleanupPass(
     failures,
     moreWorkLikely,
   }
+}
+
+function isMissingSqliteTableError(cause: unknown, tableName: string): boolean {
+  const message = cause instanceof Error ? cause.message : String(cause)
+  return message.includes(`no such table: ${tableName}`)
 }
